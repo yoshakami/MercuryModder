@@ -678,7 +678,7 @@ public class ModifyCommand : ICommand
     private static StructPropertyData GetMPTEntry(UAsset asset, Song song, int songId, uint gameVersion, bool recommended = false, bool offline = false)
     {
         var extra = song.Extra ?? new Song.SongExtra();
-        var tags = extra.Tags ?? Array.Empty<Song.SongTag>();
+        var tags = extra.Tags ?? Array.Empty<int>();
         int scoreGenre = extra.ScoreGenre >= 0
             ? extra.ScoreGenre
             : offline ? Array.IndexOf(GENRES_OFFLINE, song.Info.GenreOffline) : Array.IndexOf(GENRES, song.Info.Genre);
@@ -740,16 +740,16 @@ public class ModifyCommand : ICommand
                 new FloatPropertyData(FName.FromString(asset, "PreviewBeginTime")) { Value = song.Info.PreviewStart },
                 new FloatPropertyData(FName.FromString(asset, "PreviewSeconds")) { Value = song.Info.PreviewLength },
                 new IntPropertyData(FName.FromString(asset, "ScoreGenre")) { Value = scoreGenre },
-                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock0")) { Value = ((int)tags.ElementAtOrDefault<Song.SongTag>(0)) },
-                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock1")) { Value = ((int)tags.ElementAtOrDefault<Song.SongTag>(1)) },
-                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock2")) { Value = ((int)tags.ElementAtOrDefault<Song.SongTag>(2)) },
-                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock3")) { Value = ((int)tags.ElementAtOrDefault<Song.SongTag>(3)) },
-                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock4")) { Value = ((int)tags.ElementAtOrDefault<Song.SongTag>(4)) },
-                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock5")) { Value = ((int)tags.ElementAtOrDefault<Song.SongTag>(5)) },
-                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock6")) { Value = ((int)tags.ElementAtOrDefault<Song.SongTag>(6)) },
-                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock7")) { Value = ((int)tags.ElementAtOrDefault<Song.SongTag>(7)) },
-                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock8")) { Value = ((int)tags.ElementAtOrDefault<Song.SongTag>(8)) },
-                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock9")) { Value = ((int)tags.ElementAtOrDefault<Song.SongTag>(9)) },
+                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock0")) { Value = tags.ElementAtOrDefault<int>(0)) },
+                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock1")) { Value = tags.ElementAtOrDefault<int>(1)) },
+                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock2")) { Value = tags.ElementAtOrDefault<int>(2)) },
+                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock3")) { Value = tags.ElementAtOrDefault<int>(3)) },
+                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock4")) { Value = tags.ElementAtOrDefault<int>(4)) },
+                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock5")) { Value = tags.ElementAtOrDefault<int>(5)) },
+                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock6")) { Value = tags.ElementAtOrDefault<int>(6)) },
+                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock7")) { Value = tags.ElementAtOrDefault<int>(7)) },
+                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock8")) { Value = tags.ElementAtOrDefault<int>(8)) },
+                new IntPropertyData(FName.FromString(asset, "MusicTagForUnlock9")) { Value = tags.ElementAtOrDefault<int>(9)) },
                 new UInt64PropertyData(FName.FromString(asset, "WorkBuffer")) { Value = extra.WorkBuffer },
                 new StrPropertyData(FName.FromString(asset, "AssetFullPath")) { Value = FString.FromString($"D:/project/Mercury/Mercury/Content//MusicData/S{songId:00-000}") }
             }

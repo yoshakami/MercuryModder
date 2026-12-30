@@ -223,16 +223,27 @@ public class ExportCommand : ICommand
             chartPaths[diff] = $"{gameDir}/Mercury/Content/MusicData/{assetDir}/S{id:00-000}_{diff:00}.mer";
             if (!File.Exists(chartPaths[diff])) missing.Add(chartPaths[diff]);
         }
-        if (missing.Count != 0)
+        // Missing diffs (6267-6283 group: no normal/hard .mer) export
+        // partially instead of losing the song; modify fills the gaps
+        // with dummy charts. Only a song with NO charts is skipped.
+        HashSet<int> presentDiffs = new();
+        for (int diff = 0; diff < diffCount; diff++)
+            if (File.Exists(chartPaths[diff])) presentDiffs.Add(diff);
+        if (presentDiffs.Count == 0)
         {
-            Console.WriteLine($"{id:0000} missing chart file(s), skipping song untouched:");
+            Console.WriteLine($"{id:0000} no chart files at all, skipping song untouched:");
             foreach (string path in missing) Console.WriteLine($"\t{path}");
             return;
+        }
+        if (missing.Count != 0)
+        {
+            Console.WriteLine($"{id:0000} missing chart file(s), exporting the diffs that exist:");
+            foreach (string path in missing) Console.WriteLine($"\t{path}");
         }
 
         // Load charts to get cue names (also validates that they parse).
         Dictionary<int, string> diffCues = new();
-        for (int diff = 0; diff < diffCount; diff++)
+        foreach (int diff in presentDiffs)
         {
             Song.ChartContainer cc = new Song.ChartContainer(chartPaths[diff], new NotationReadArgs());
             diffCues[diff] = cc.Entry.AudioFile;
@@ -247,18 +258,25 @@ public class ExportCommand : ICommand
         // and in single-track mode whenever its cue differs from the shared cue.
         // Inferno is therefore never exported without audio.
         List<(string FileName, byte[] WavBytes)> audioFiles = new();
-        bool singleTrack = diffCues[0] == diffCues[1] && diffCues[1] == diffCues[2];
-        if (singleTrack)
+        void AddAudio(string fileName, string cueName)
         {
-            audioFiles.Add(("track.wav", ExtractCueWav(cueFile, banks, bankStreams, diffCues[0])));
+            byte[]? wav = ExtractCueWav(cueFile, banks, bankStreams, cueName);
+            if (wav != null) audioFiles.Add((fileName, wav));
+        }
+        var baseCues = diffCues.Where(kv => kv.Key < 3).Select(kv => kv.Value).Distinct().ToList();
+        bool singleTrack = baseCues.Count <= 1;
+        if (singleTrack && baseCues.Count == 1)
+        {
+            AddAudio("track.wav", baseCues[0]);
         }
         else
         {
-            for (int diff = 0; diff < 3; diff++)
-                audioFiles.Add(($"track-{DIFF_NAMES[diff]}.wav", ExtractCueWav(cueFile, banks, bankStreams, diffCues[diff])));
+            foreach (int diff in presentDiffs.Where(d => d < 3))
+                AddAudio($"track-{DIFF_NAMES[diff]}.wav", diffCues[diff]);
         }
-        if (diffInferno != 0.0f && !(singleTrack && diffCues[3] == diffCues[0]))
-            audioFiles.Add(("track-inferno.wav", ExtractCueWav(cueFile, banks, bankStreams, diffCues[3])));
+        if (diffInferno != 0.0f && diffCues.ContainsKey(3)
+            && !(singleTrack && baseCues.Contains(diffCues[3])))
+            AddAudio("track-inferno.wav", diffCues[3]);
 
         // Jacket is best-effort: a broken jacket shouldn't lose the whole song.
         byte[]? jacketPng = null;
@@ -292,7 +310,7 @@ public class ExportCommand : ICommand
             stream.Write(jacketPng, 0, jacketPng.Length);
         }
 
-        for (int diff = 0; diff < diffCount; diff++)
+        foreach (int diff in presentDiffs)
             File.Copy(chartPaths[diff], $"{outDir}/{DIFF_NAMES[diff]}.mer", overwrite: true);
 
         foreach ((string fileName, byte[] wavBytes) in audioFiles)
@@ -406,9 +424,9 @@ public class ExportCommand : ICommand
         Song.SongExtra extra = new();
 
         // --- MusicParameterTable ---
-        List<Song.SongTag> tags = new();
+        List<int> tags = new();
         for (int i = 0; i < 10; i++)
-            tags.Add((Song.SongTag)(TryGet<int>(mptEntry, $"MusicTagForUnlock{i}", out int tag) ? tag : 0));
+            tags.Add(TryGet<int>(mptEntry, $"MusicTagForUnlock{i}", out int tag) ? tag : 0);
         extra.Tags = tags.ToArray();
 
         Assign<string>(mptEntry, "MovieAssetName", v => extra.MovieAsset = v);
@@ -486,12 +504,25 @@ public class ExportCommand : ICommand
         return extra;
     }
 
-    static byte[] ExtractCueWav(AcbAsset cueFile, List<CriAfs2Archive> banks, List<Stream> bankStreams, string cueName)
+    // Returns null (with a warning naming the cue) instead of throwing:
+    // some charts point at cues that are not in the cue sheet
+    // ('empty.ogg', the 6269/6270/6274/6275/6278/6279 group), and losing
+    // the audio must not lose the charts/meta/jacket with it.
+    static byte[]? ExtractCueWav(AcbAsset cueFile, List<CriAfs2Archive> banks, List<Stream> bankStreams, string cueName)
     {
-        Cue cue = cueFile.GetCue(cueName);
-        Track track = cueFile.GetTrack(cue.TrackIds[1]);
-        CriAfs2Archive bank = banks[track.StreamAwbPortNo];
-        CriAfs2Entry entry = bank.GetById(track.StreamAwbId);
+        Cue? cue;
+        try { cue = cueFile.GetCue(cueName); }
+        catch (KeyNotFoundException) { cue = null; }
+        Track? track = (cue?.TrackIds != null && cue.TrackIds.Length > 1)
+            ? cueFile.GetTrack(cue.TrackIds[1]) : null;
+        CriAfs2Archive? bank = (track != null && track.StreamAwbPortNo < banks.Count)
+            ? banks[track.StreamAwbPortNo] : null;
+        CriAfs2Entry? entry = bank?.GetById(track!.StreamAwbId);
+        if (entry == null)
+        {
+            Console.WriteLine($"\tWARNING: audio cue '{cueName}' not found in cue sheet, track.wav not written -- supply it by hand");
+            return null;
+        }
         byte[] hcaBytes = new byte[entry.Length];
         using var trackStream = entry.Open(bankStreams[track.StreamAwbPortNo]);
         // A single Read() may return short; ReadExactly fills the buffer or throws.

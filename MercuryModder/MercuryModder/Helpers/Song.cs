@@ -66,7 +66,7 @@ public class Song
         var extraPath = songDirectory.ToString() + "/extra.toml";
         SongExtra extra = new();
         if (File.Exists(extraPath)) extra = TomletMain.To<SongExtra>(File.ReadAllText(extraPath)) ?? new SongExtra();
-        extra.Tags ??= Array.Empty<SongTag>();
+        extra.Tags ??= Array.Empty<int>();
         return extra;
     }
 
@@ -513,7 +513,10 @@ public class Song
         public DateTimeOffset? InfDisableDate { get; set; }
 
         [TomlProperty("tags")]
-        public SongTag[] Tags { get; set; } = {};
+        // Raw ints, not the SongTag enum: builds contain tag values the
+        // enum does not declare (40022, 40025, ... in Nana+), and Tomlet
+        // refuses to serialize undeclared enum values, losing the song.
+        public int[] Tags { get; set; } = {};
 
         [TomlProperty("movie_asset")]
         public string MovieAsset { get; set; } = "-";
