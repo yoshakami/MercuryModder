@@ -1,3 +1,4 @@
+using System.Globalization;
 using UAssetAPI.PropertyTypes.Objects;
 using UAssetAPI.PropertyTypes.Structs;
 
@@ -13,7 +14,7 @@ public static class UAssetExtensions
         if (prop.GetType() != typeof(T)) throw new Exception($"Property {str} is not of type {typeof(T)}");
         return prop as T;
     }
-    
+
     public static bool TryGetValue<T>(this StructPropertyData str, string property, out T value)
     {
         PropertyData prop = str[property];
@@ -21,8 +22,18 @@ public static class UAssetExtensions
             value = default!;
             return false;
         }
-        value = prop.ConvertTo<T>();
-        return true;
+        try
+        {
+            value = prop.ConvertTo<T>();
+            return true;
+        }
+        catch (Exception e) when (e is InvalidCastException or FormatException or OverflowException)
+        {
+            // Present but not convertible to T: that is a "no" for a
+            // Try* method, not a crash.
+            value = default!;
+            return false;
+        }
     }
 
     public static T GetValue<T>(this StructPropertyData str, string property)
@@ -54,12 +65,23 @@ public static class UAssetExtensions
         };
         Type target = typeof(T);
 
-        if (target == typeof(string)) return (T) (object) (raw?.ToString() ?? "");
+        if (target == typeof(string))
+        {
+            // Invariant culture: a float must become "1.5", never "1,5"
+            // under e.g. fr-FR.
+            string text = raw switch
+            {
+                null => "",
+                IFormattable f => f.ToString(null, CultureInfo.InvariantCulture),
+                _ => raw.ToString() ?? "",
+            };
+            return (T) (object) text;
+        }
         if (raw == null) throw new Exception($"Property {prop.Name} has no value");
         if ((raw is float or double) && Type.GetTypeCode(target) is >= TypeCode.SByte and <= TypeCode.UInt64) {
             throw new InvalidCastException($"Property {prop.Name} wont losslessly convert from {prop.GetType().Name} to {typeof(T).Name}");
         }
 
-        return (T) Convert.ChangeType(raw, target);
+        return (T) Convert.ChangeType(raw, target, CultureInfo.InvariantCulture);
     }
 }

@@ -9,9 +9,13 @@ public class RecommendStore
     public static List<string> ReadFromFile(string path)
     {
         if (!File.Exists(path)) return new List<string>();
-        return TomletMain.To<RecommendConfig>(File.ReadAllText(path)).Songs.ToList();
+        // A recommend.toml without a `songs` key (or an empty file) means
+        // "no recommendations", not a NullReferenceException.
+        var config = TomletMain.To<RecommendConfig>(File.ReadAllText(path));
+        if (config?.Songs == null) return new List<string>();
+        return config.Songs.Where(s => s != null).ToList();
     }
-    
+
     public static void SaveToFile(List<string> songs, string path)
     {
         var c = new RecommendConfig();

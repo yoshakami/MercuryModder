@@ -52,7 +52,7 @@ public class AudioHelper
     public static byte[] GetHCAFromWAVFile(string wavPath, bool looping = false)
     {
         string hcaPath = Path.ChangeExtension(wavPath, "hca");
-        if (!File.Exists(wavPath))
+        if (!File.Exists(hcaPath))
         {
             var wavBytes = File.ReadAllBytes(wavPath);
             byte[] hcaBytes = AudioHelper.ConvertWAVToHCA(wavBytes, looping);

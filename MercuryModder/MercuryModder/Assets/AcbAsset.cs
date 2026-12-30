@@ -39,59 +39,53 @@ public class AcbAsset
     {
         // Extract the ACB contents out of the asset
         Asset = new UAsset(path, true, EngineVersion.VER_UE4_19);
-        var cueSheet = Asset.Exports[0] as NormalExport;
+        var cueSheet = Asset.Exports.FirstOrDefault() as NormalExport
+            ?? throw new InvalidDataException($"{path}: first export is not a cue sheet (NormalExport)");
+        if (cueSheet.Extras == null || cueSheet.Extras.Length < 20)
+            throw new InvalidDataException($"{path}: cue sheet has no ACB data (Extras missing or shorter than the 20-byte prefix)");
         var cueData = cueSheet.Extras.ToList().Skip(20).ToArray();
 
         // Parse the root table
         MainTable = new CriTable();
         MainTable.Load(cueData);
+        if (MainTable.Rows.Count == 0)
+            throw new InvalidDataException($"{path}: ACB root table has no rows");
 
-        // Parse relevant tables
-        WaveformTable = new CriTable();
-        WaveformTable.Load(MainTable.Rows[0]["WaveformTable"] as byte[]);
-        SynthTable = new CriTable();
-        SynthTable.Load(MainTable.Rows[0]["SynthTable"] as byte[]);
-        TrackEventTable = new CriTable();
-        TrackEventTable.Load(MainTable.Rows[0]["TrackEventTable"] as byte[]);
-        TrackTable = new CriTable();
-        TrackTable.Load(MainTable.Rows[0]["TrackTable"] as byte[]);
-        SequenceTable = new CriTable();
-        SequenceTable.Load(MainTable.Rows[0]["SequenceTable"] as byte[]);
-        CueTable = new CriTable();
-        CueTable.Load(MainTable.Rows[0]["CueTable"] as byte[]);
-        CueNameTable = new CriTable();
-        CueNameTable.Load(MainTable.Rows[0]["CueNameTable"] as byte[]);
-        var streamAwbData = MainTable.Rows[0]["StreamAwbHash"] as byte[];
-        if (streamAwbData.Length > 16) {
-            StreamAwbTable = new CriTable();
-            StreamAwbTable.Load(streamAwbData);
-        }
-        var streamAwbHashData = MainTable.Rows[0]["StreamAwbAfs2Header"] as byte[];
-        if (streamAwbHashData.Length > 0) {
-            StreamAwbHeadersTable = new CriTable();
-            StreamAwbHeadersTable.Load(streamAwbHashData);
-        }
-        byte[] wavExtData = MainTable.Rows[0]["WaveformExtensionDataTable"] as byte[];
-        if (wavExtData.Length > 0) {
-            WaveformExtensionDataTable = new CriTable();
-            WaveformExtensionDataTable.Load(wavExtData);
-        }
+        // Parse relevant tables. Required tables fail with the field
+        // named; optional ones (AWB hash/header, waveform extension)
+        // may be absent and are then left null.
+        WaveformTable = LoadChildTable("WaveformTable", required: true);
+        SynthTable = LoadChildTable("SynthTable", required: true);
+        TrackEventTable = LoadChildTable("TrackEventTable", required: true);
+        TrackTable = LoadChildTable("TrackTable", required: true);
+        SequenceTable = LoadChildTable("SequenceTable", required: true);
+        CueTable = LoadChildTable("CueTable", required: true);
+        CueNameTable = LoadChildTable("CueNameTable", required: true);
+        StreamAwbTable = LoadChildTable("StreamAwbHash", required: false, minLength: 17);
+        StreamAwbHeadersTable = LoadChildTable("StreamAwbAfs2Header", required: false, minLength: 1);
+        WaveformExtensionDataTable = LoadChildTable("WaveformExtensionDataTable", required: false, minLength: 1);
 
-        CueTable.Fields["UserData"].DefaultValue = "";
-        SynthTable.Fields["VoiceLimitGroupName"].DefaultValue = "";
-        TrackTable.Fields["TargetName"].DefaultValue = "";
-        TrackTable.Fields["TargetAcbName"].DefaultValue = "";
+        SetFieldDefault(CueTable, "UserData", "");
+        SetFieldDefault(SynthTable, "VoiceLimitGroupName", "");
+        SetFieldDefault(TrackTable, "TargetName", "");
+        SetFieldDefault(TrackTable, "TargetAcbName", "");
 
         for (int i = 0; i < CueNameTable.Rows.Count; i++)
         {
             var nameRow = CueNameTable.Rows[i];
-            cueNames[nameRow.GetValue<string>("CueName")] = nameRow.GetValue<ushort>("CueIndex");
+            string cueName = nameRow.GetValue<string>("CueName")
+                ?? throw new InvalidDataException($"CueNameTable row {i} has no CueName");
+            int cueIndex = ReadInt(nameRow, "CueIndex", $"cue '{cueName}'");
+            if (cueIndex < 0 || cueIndex > ushort.MaxValue)
+                throw new InvalidDataException($"Cue '{cueName}' has out-of-range CueIndex {cueIndex}");
+            if (!cueNames.TryAdd(cueName, (ushort)cueIndex))
+                throw new InvalidDataException($"Duplicate cue name '{cueName}' in cue sheet");
         }
 
         for (int i = 0; i < CueTable.Rows.Count; i++)
         {
             var cueRow = CueTable.Rows[i];
-            cues[(ushort) i] = Cue.FromRow(this, cueRow, (ushort) i);
+            cues[checked((ushort) i)] = Cue.FromRow(this, cueRow, checked((ushort) i));
 
             var cueId = cueRow.GetValue<uint>("CueId");
             if (cueId > lastCueID) lastCueID = cueId;
@@ -100,22 +94,77 @@ public class AcbAsset
         for (int i = 0; i < TrackTable.Rows.Count; i++)
         {
             var trackRow = TrackTable.Rows[i];
-            tracks[(ushort) i] = Track.FromRow(this, trackRow);
+            tracks[checked((ushort) i)] = Track.FromRow(this, trackRow);
         }
+    }
+
+    private CriTable LoadChildTable(string field, bool required, int minLength = 1)
+    {
+        byte[] data = MainTable.Rows[0][field] as byte[];
+        if (data == null || data.Length < minLength)
+        {
+            if (required)
+                throw new InvalidDataException($"ACB root table is missing required child table '{field}'");
+            return null;
+        }
+        var table = new CriTable();
+        table.Load(data);
+        return table;
+    }
+
+    private static void SetFieldDefault(CriTable table, string field, object value)
+    {
+        var f = table.Fields[field];
+        if (f != null) f.DefaultValue = value;
+    }
+
+    // CRI integer fields are not always stored in the CLR type a caller
+    // would guess (short vs ushort), and unboxing the wrong one throws;
+    // read through Convert so e.g. an EventIndex of -1 is seen as -1.
+    internal static int ReadInt(CriRow row, string field, string context)
+    {
+        object raw = row[field]
+            ?? throw new InvalidDataException($"{context}: missing field '{field}'");
+        try
+        {
+            return Convert.ToInt32(raw, System.Globalization.CultureInfo.InvariantCulture);
+        }
+        catch (Exception e) when (e is InvalidCastException or FormatException or OverflowException)
+        {
+            throw new InvalidDataException($"{context}: field '{field}' value '{raw}' is not a valid integer", e);
+        }
+    }
+
+    internal static CriRow RowAt(CriTable table, int index, string context, string tableName)
+    {
+        if (table == null)
+            throw new InvalidDataException($"{context}: {tableName} is missing from the cue sheet");
+        if (index < 0 || index >= table.Rows.Count)
+            throw new InvalidDataException($"{context}: {tableName} index {index} is out of range (table has {table.Rows.Count} rows)");
+        return table.Rows[index];
     }
 
     public Cue GetCue(string name)
     {
-        return cues[cueNames[name]];
+        if (name == null || !cueNames.TryGetValue(name, out ushort index) || !cues.TryGetValue(index, out Cue cue))
+            throw new KeyNotFoundException($"No cue named '{name}' in cue sheet");
+        return cue;
     }
 
     public Track GetTrack(ushort id)
     {
-        return tracks[id];
+        if (!tracks.TryGetValue(id, out Track track))
+            throw new KeyNotFoundException($"No track with id {id} in cue sheet");
+        return track;
     }
 
     public int AddAwb(string name)
     {
+        if (StreamAwbTable == null)
+            throw new InvalidOperationException("Cannot add an AWB: cue sheet has no StreamAwbHash table");
+        if (StreamAwbTable.Rows.Any(row => (row["Name"] as string) == name))
+            throw new InvalidOperationException($"AWB '{name}' already exists in cue sheet (refusing to add a duplicate row)");
+
         CriRow row = StreamAwbTable.NewRow();
 
         // Using a placeholder hash here since it won't be known until after all
@@ -129,12 +178,19 @@ public class AcbAsset
 
     public void SetAwbHash(string name, byte[] hash)
     {
-        var row = StreamAwbTable.Rows.FirstOrDefault(row => (row["Name"] as string) == name);
+        if (hash == null || hash.Length != 16)
+            throw new ArgumentException($"AWB hash for '{name}' must be 16 bytes (MD5), got {hash?.Length.ToString() ?? "null"}", nameof(hash));
+        var row = StreamAwbTable?.Rows.FirstOrDefault(row => (row["Name"] as string) == name)
+            ?? throw new KeyNotFoundException($"No AWB named '{name}' in cue sheet");
         row["Hash"] = hash;
     }
 
     public void SetAwbHeader(int index, byte[] header)
     {
+        if (StreamAwbHeadersTable == null)
+            throw new InvalidOperationException("Cannot set an AWB header: cue sheet has no StreamAwbAfs2Header table");
+        if (index < 0)
+            throw new ArgumentOutOfRangeException(nameof(index), index, "AWB header index must not be negative");
         if (index >= StreamAwbHeadersTable.Rows.Count)
         {
             while (StreamAwbHeadersTable.Rows.Count <= index)
@@ -149,6 +205,19 @@ public class AcbAsset
 
     public int AddTrack(uint streamAwbId, uint streamAwbPortNo, int sampleCount, short commandIndex, int loopFlag = 1, short extData = -1, byte channels = 2, ushort sampleRate = 48000)
     {
+        // Validate every narrowing cast up front, before mutating any
+        // table, so an overflow throws instead of wrapping an id.
+        int waveformId = WaveformTable.Rows.Count;
+        int synthId = SynthTable.Rows.Count;
+        int trackEventId = TrackEventTable.Rows.Count;
+        if (streamAwbId > ushort.MaxValue) throw new OverflowException($"StreamAwbId {streamAwbId} does not fit in ushort");
+        if (streamAwbPortNo > ushort.MaxValue) throw new OverflowException($"StreamAwbPortNo {streamAwbPortNo} does not fit in ushort");
+        if (sampleCount < 0) throw new ArgumentOutOfRangeException(nameof(sampleCount), sampleCount, "Sample count must not be negative");
+        if (loopFlag < 0 || loopFlag > byte.MaxValue) throw new OverflowException($"LoopFlag {loopFlag} does not fit in byte");
+        if (waveformId > ushort.MaxValue) throw new OverflowException($"Waveform id {waveformId} does not fit in ushort");
+        if (synthId > ushort.MaxValue) throw new OverflowException($"Synth id {synthId} does not fit in ushort");
+        if (trackEventId > short.MaxValue) throw new OverflowException($"Track event id {trackEventId} does not fit in short (EventIndex)");
+
         var waveform = WaveformTable.NewRow();
         waveform["NumChannels"] = channels;
         waveform["LoopFlag"] = (byte)loopFlag;
@@ -158,9 +227,7 @@ public class AcbAsset
         waveform["StreamAwbPortNo"] = (ushort)streamAwbPortNo;
         waveform["StreamAwbId"] = (ushort)streamAwbId;
         WaveformTable.Rows.Add(waveform);
-        var waveformId = WaveformTable.Rows.Count - 1;
 
-        var synthId = SynthTable.Rows.Count;
         var synth = SynthTable.NewRow();
         var referenceItems = new byte[4];
         Buffer.BlockCopy(BitConverter.GetBytes((ushort)1).Reverse().ToArray(), 0, referenceItems, 0, 2);
@@ -182,7 +249,6 @@ public class AcbAsset
         Buffer.BlockCopy(BitConverter.GetBytes((ushort)0).Reverse().ToArray(), 0, command, 8, 2);
         trackEvent["Command"] = command;
         TrackEventTable.Rows.Add(trackEvent);
-        var trackEventId = TrackEventTable.Rows.Count - 1;
 
         var track = TrackTable.NewRow();
         track["CommandIndex"] = commandIndex;
@@ -190,13 +256,40 @@ public class AcbAsset
         // track["TargetName"] = "";
         // track["TargetAcbName"] = "";
         TrackTable.Rows.Add(track);
-        return TrackTable.Rows.Count - 1;
+        int trackId = TrackTable.Rows.Count - 1;
+        // Keep the lookup dictionary in sync so GetTrack sees new tracks.
+        tracks[checked((ushort)trackId)] = Track.FromRow(this, track);
+        return trackId;
     }
 
     public uint AddCue(string name, int[] trackIds, int length, short commandIndex = 1)
     {
-        var sequence = SequenceTable.NewRow();
+        if (string.IsNullOrEmpty(name))
+            throw new ArgumentException("Cue name must not be null or empty", nameof(name));
+        if (cueNames.ContainsKey(name))
+            throw new InvalidOperationException($"Cue '{name}' already exists in cue sheet (refusing to add a duplicate)");
+        if (trackIds == null)
+            throw new ArgumentNullException(nameof(trackIds));
+        if (length < 0)
+            throw new ArgumentOutOfRangeException(nameof(length), length, "Cue length must not be negative");
+        foreach (int trackId in trackIds)
+        {
+            if (trackId < 0 || trackId > ushort.MaxValue)
+                throw new OverflowException($"Track id {trackId} for cue '{name}' does not fit in ushort");
+        }
+        if (trackIds.Length > short.MaxValue)
+            throw new OverflowException($"Cue '{name}' has {trackIds.Length} tracks, more than fits in short (NumTracks)");
+
         var sequenceId = SequenceTable.Rows.Count;
+        int cueIndex = CueTable.Rows.Count;
+        if (sequenceId > short.MaxValue)
+            throw new OverflowException($"Sequence id {sequenceId} for cue '{name}' does not fit in short (ReferenceIndex)");
+        if (cueIndex > short.MaxValue)
+            throw new OverflowException($"Cue index {cueIndex} for cue '{name}' does not fit in short (CueIndex)");
+        if (lastCueID == uint.MaxValue)
+            throw new OverflowException($"No cue ids left for cue '{name}'");
+
+        var sequence = SequenceTable.NewRow();
         sequence["NumTracks"] = (short)trackIds.Length;
         var trackIndex = new byte[trackIds.Length * 2];
         for (int i = 0; i < trackIds.Length; i++) Buffer.BlockCopy(BitConverter.GetBytes((ushort)trackIds[i]).Reverse().ToArray(), 0, trackIndex, i * 2, 2);
@@ -216,8 +309,18 @@ public class AcbAsset
 
         var cueName = CueNameTable.NewRow();
         cueName["CueName"] = name;
-        cueName["CueIndex"] = (short)(CueTable.Rows.Count - 1);
+        cueName["CueIndex"] = (short)cueIndex;
         CueNameTable.Rows.Add(cueName);
+
+        // Keep the lookup dictionaries in sync so GetCue sees new cues.
+        cueNames[name] = checked((ushort)cueIndex);
+        cues[checked((ushort)cueIndex)] = new Cue
+        {
+            ID = cueId,
+            Name = name,
+            TrackIds = trackIds.Select(id => checked((ushort)id)).ToArray(),
+        };
+        cues[checked((ushort)cueIndex)].SetRow(cue, this);
 
         return cueId;
     }
@@ -237,8 +340,13 @@ public class AcbAsset
         MainTable.Rows[0]["CueNameTable"] = CueNameTable.Save();
         if (StreamAwbTable != null) MainTable.Rows[0]["StreamAwbHash"] = StreamAwbTable.Save();
         if (StreamAwbHeadersTable != null) MainTable.Rows[0]["StreamAwbAfs2Header"] = StreamAwbHeadersTable.Save();
-        if (WaveformExtensionDataTable != null) MainTable.Rows[0]["WaveformExtensionData"] = WaveformExtensionDataTable.Save();
+        if (WaveformExtensionDataTable != null) MainTable.Rows[0]["WaveformExtensionDataTable"] = WaveformExtensionDataTable.Save();
 
+        // NOTE: the 172-byte-per-cue StreamAwbTocWork size, the 0x40C
+        // prefix offset in Save(), and the rebuilt 20-byte prefix are
+        // left exactly as they were: changing any of them changes the
+        // output ACB for valid inputs, and they are unverified across
+        // game versions.
         // Extend AwbTocWork, seems to be used as some internal scratch buffer in memory after loading? (lol)
         // var tocWork = MainTable.Rows[0]["StreamAwbTocWork"] as byte[];
         // Array.Resize(ref tocWork, tocWork.Length + 172 * 24); // TODO: seems to be 172 * song count from checks, but need to do comparisons between game vers
@@ -247,6 +355,19 @@ public class AcbAsset
         // Serialize root table
         MainTable.WriterSettings = CriTableWriterSettings.Adx2Settings;
         return MainTable.Save();
+    }
+
+    private static int CountAwbSlots(byte[] acbContent)
+    {
+        var root = new CriTable();
+        root.Load(acbContent);
+        if (root.Rows.Count == 0)
+            throw new InvalidDataException("Imported ACB root table has no rows");
+        byte[] streamAwbData = root.Rows[0]["StreamAwbHash"] as byte[];
+        if (streamAwbData == null || streamAwbData.Length <= 16) return 0;
+        var streamAwbTable = new CriTable();
+        streamAwbTable.Load(streamAwbData);
+        return streamAwbTable.Rows.Count;
     }
 
     public void Save(string path, byte[] content = null)
@@ -263,9 +384,15 @@ public class AcbAsset
         acbExtra.AddRange(acbContent);
 
         // Re-pack the asset
-        var cueSheet = Asset.Exports[0] as NormalExport;
+        var cueSheet = Asset.Exports.FirstOrDefault() as NormalExport
+            ?? throw new InvalidDataException("First export is not a cue sheet (NormalExport)");
         cueSheet.Extras = acbExtra.ToArray();
-        (cueSheet["NumSlots"] as IntPropertyData).Value = StreamAwbTable.Rows.Count;
+        // NumSlots must describe the ACB being written: when importing
+        // an external ACB that is the imported file's AWB count, not
+        // the count from the asset being overwritten.
+        int? slotCount = content != null ? CountAwbSlots(content) : StreamAwbTable?.Rows.Count;
+        if (slotCount.HasValue && cueSheet["NumSlots"] is IntPropertyData numSlots)
+            numSlots.Value = slotCount.Value;
         Asset.Write(path);
     }
 }
@@ -274,10 +401,14 @@ class CueNameComparer : Comparer<CriRow>
 {
     public override int Compare(CriRow x, CriRow y)
     {
-        var xName = x.GetValue<string>("CueName");
-        var yName = y.GetValue<string>("CueName");
+        var xName = x?.GetValue<string>("CueName");
+        var yName = y?.GetValue<string>("CueName");
 
-        return xName.CompareTo(yName);
+        // Ordinal (bytewise) order, matching what CRI's binary search
+        // over cue names expects. The old culture-sensitive CompareTo
+        // could order "_"/case/Japanese names differently under e.g.
+        // fr-FR vs ja-JP; this can change row order vs such locales.
+        return StringComparer.Ordinal.Compare(xName, yName);
     }
 }
 
@@ -290,18 +421,30 @@ public class Cue
     private CriRow row;
     private AcbAsset parent;
 
+    internal void SetRow(CriRow cueRow, AcbAsset asset)
+    {
+        row = cueRow;
+        parent = asset;
+    }
+
     public static Cue FromRow(AcbAsset asset, CriRow row, ushort id)
     {
-        string name = asset.CueNameTable.Rows.FirstOrDefault(row => row.GetValue<ushort>("CueIndex") == id).GetValue<string>("CueName");
+        CriRow nameRow = asset.CueNameTable.Rows.FirstOrDefault(
+            r => AcbAsset.ReadInt(r, "CueIndex", $"cue index {id}") == id);
+        string name = nameRow?.GetValue<string>("CueName")
+            ?? throw new InvalidDataException($"Cue index {id} has no CueName row");
 
-        ushort synthId = row.GetValue<ushort>("ReferenceIndex");
-        CriRow sequenceRow = asset.SequenceTable.Rows[synthId];
-        
-        var tracksBuf = sequenceRow.GetValue<byte[]>("TrackIndex");
+        int sequenceId = AcbAsset.ReadInt(row, "ReferenceIndex", $"cue '{name}'");
+        CriRow sequenceRow = AcbAsset.RowAt(asset.SequenceTable, sequenceId, $"cue '{name}'", "SequenceTable");
+
+        var tracksBuf = sequenceRow.GetValue<byte[]>("TrackIndex")
+            ?? throw new InvalidDataException($"Cue '{name}': sequence {sequenceId} has no TrackIndex");
+        if (tracksBuf.Length % 2 != 0)
+            throw new InvalidDataException($"Cue '{name}': TrackIndex has odd length {tracksBuf.Length}");
         ushort[] tracks = new ushort[tracksBuf.Length / 2];
         for (int i = 0; i < tracksBuf.Length; i += 2)
         {
-            tracks[i / 2] = (ushort) (tracksBuf[1] | (tracksBuf[0] << 8));
+            tracks[i / 2] = (ushort) (tracksBuf[i + 1] | (tracksBuf[i] << 8));
         }
 
         return new Cue() {
@@ -331,18 +474,25 @@ public class Track
 
     public static Track FromRow(AcbAsset asset, CriRow row)
     {
-        var eventRow = asset.TrackEventTable.Rows[row.GetValue<ushort>("EventIndex")];
-        byte[] command = eventRow.GetValue<byte[]>("Command");
+        int eventIndex = AcbAsset.ReadInt(row, "EventIndex", "track");
+        var eventRow = AcbAsset.RowAt(asset.TrackEventTable, eventIndex, "track", "TrackEventTable");
+        byte[] command = eventRow.GetValue<byte[]>("Command")
+            ?? throw new InvalidDataException($"Track event {eventIndex} has no Command");
+        if (command.Length < 7)
+            throw new InvalidDataException($"Track event {eventIndex}: Command is {command.Length} bytes, expected at least 7");
 
         // __Very__ naive, assumes that all cues will have the same pattern of commands
         // to extract the ID of the synth played in the given track
         // Also ignores the fact that multiple synths can be played in a single track
         ushort synthId = (ushort) (command[6] | (command[5] << 8));
-        var synthRow = asset.SynthTable.Rows[synthId];
-        byte[] synthRefs = synthRow.GetValue<byte[]>("ReferenceItems");
+        var synthRow = AcbAsset.RowAt(asset.SynthTable, synthId, $"track event {eventIndex}", "SynthTable");
+        byte[] synthRefs = synthRow.GetValue<byte[]>("ReferenceItems")
+            ?? throw new InvalidDataException($"Synth {synthId} has no ReferenceItems");
+        if (synthRefs.Length < 4)
+            throw new InvalidDataException($"Synth {synthId}: ReferenceItems is {synthRefs.Length} bytes, expected at least 4");
 
         ushort waveformId = (ushort) (synthRefs[3] | (synthRefs[2] << 8));
-        var waveformRow = asset.WaveformTable.Rows[waveformId];
+        var waveformRow = AcbAsset.RowAt(asset.WaveformTable, waveformId, $"synth {synthId}", "WaveformTable");
 
         return new Track() {
             StreamAwbPortNo = waveformRow.GetValue<ushort>("StreamAwbPortNo"),

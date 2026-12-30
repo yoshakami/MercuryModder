@@ -46,15 +46,34 @@ public class VoiceAddCommand : ICommand
         DirectoryInfo gameDir = result.GetValue<DirectoryInfo>("--gameDir");
         DirectoryInfo outputDir = result.GetValue<DirectoryInfo>("--output");
 
+        string awbPath = $"{outputDir}/Mercury/Content/Sound/Voice/MER_VOICE_MOD.awb";
+        // Refuse up front if a previous run already produced this AWB:
+        // re-running would append a duplicate-named AWB row and leave
+        // the new row's hash zeroed. Delete/rename it to run again.
+        if (File.Exists(awbPath))
+            throw new InvalidOperationException(
+                $"{awbPath} already exists; refusing to run voiceadd again over it. " +
+                "Delete or rename it (and use a clean MER_VOICE cue sheet) first.");
+
+        var audioFiles = audioDir.EnumerateFiles("*.wav")
+            .OrderBy(f => f.Name, StringComparer.Ordinal)
+            .ToList();
+        if (audioFiles.Count == 0)
+            throw new InvalidOperationException($"No .wav files found in {audioDir}; nothing to add");
+
         AcbAsset cueFile = new AcbAsset($"{gameDir}/Mercury/Content/Sound/Voice/MER_VOICE.uasset");
         CriAfs2Archive awb = new CriAfs2Archive();
         uint awbCounter = 0;
         var awbId = (uint)cueFile.AddAwb("MER_VOICE_MOD");
 
-        foreach (var file in audioDir.EnumerateFiles("*.wav"))
+        var seenCues = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var file in audioFiles)
         {
             string cueName = Path.GetFileNameWithoutExtension(file.Name);
             Console.WriteLine(cueName);
+            if (!seenCues.Add(cueName))
+                throw new InvalidOperationException($"Multiple .wav files for cue '{cueName}'; refusing to add it twice");
+
             byte[] hcaBytes = AudioHelper.GetHCAFromWAVFile(file.FullName);
             var hca = new HcaTrack(hcaBytes);
             awb.Add(new CriAfs2Entry
@@ -63,20 +82,24 @@ public class VoiceAddCommand : ICommand
                 FilePath = new FileInfo(Path.ChangeExtension(file.FullName, "hca"))
             });
 
-
+            // Actual channels/sample rate and cue length from the HCA.
             var trackId = cueFile.AddTrack(awbCounter, awbId, hca.NumSamples, -1, 1, -1, hca.Channels, hca.SampleRate);
-            cueFile.AddCue(cueName, new int[] { trackId }, (int)hca.Milliseconds);
+            cueFile.AddCue(cueName, new int[] { trackId }, checked((int)hca.Milliseconds));
             awbCounter += 1;
         }
 
         Directory.CreateDirectory($"{outputDir}/Mercury/Content/Sound/Voice/");
-        var awbFile = File.Open($"{outputDir}/Mercury/Content/Sound/Voice/MER_VOICE_MOD.awb", FileMode.OpenOrCreate);
-        awb.Write(awbFile);
-        awbFile.Close();
+        // CreateNew, for the same reason as the existence check above.
+        using (var awbFile = File.Open(awbPath, FileMode.CreateNew))
+        {
+            awb.Write(awbFile);
+        }
 
-        var awbStream = File.Open($"{outputDir}/Mercury/Content/Sound/Voice/MER_VOICE_MOD.awb", FileMode.Open);
-        var hash = MD5.HashData(awbStream);
-        awbStream.Close();
+        byte[] hash;
+        using (var awbStream = File.Open(awbPath, FileMode.Open))
+        {
+            hash = MD5.HashData(awbStream);
+        }
         cueFile.SetAwbHash("MER_VOICE_MOD", hash);
         cueFile.SetAwbHeader((int)awbId, awb.Header);
 

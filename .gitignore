@@ -57,3 +57,4 @@ builds/
 MercuryModder/MercuryModder/Commands/TestCommand.cs
 
 .vscode
+/.vs

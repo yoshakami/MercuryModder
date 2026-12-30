@@ -32,8 +32,14 @@ public class PrepareCommand : ICommand
         trackDir.CreateSubdirectory("Variety");
         trackDir.CreateSubdirectory("Original");
         trackDir.CreateSubdirectory("TanoC");
-        // For the purpose of adding inferno charts to existing songs
-        trackDir.CreateSubdirectory("Inferno"); 
+        trackDir.CreateSubdirectory("Invalid7");
+        // For the purpose of adding inferno charts to existing songs.
+        // (CreateSubdirectory is a no-op if it already exists.)
+        trackDir.CreateSubdirectory("Inferno");
+        // Deliberately no Invalid7/Invalid8 folders: those are only
+        // produced by export for songs whose genre is unknown, and
+        // creating them here would invite putting songs where
+        // check/modify do not look for them.
 
         Console.WriteLine($"Genre directories created in {trackDir}");
     }

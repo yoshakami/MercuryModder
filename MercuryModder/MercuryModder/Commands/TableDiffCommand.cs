@@ -51,18 +51,29 @@ public class TableDiffCommand : ICommand
 
         DataTableExport oldExport = oldAsset.Exports.OfType<DataTableExport>().Single();
         string tableName = oldExport.ObjectName.ToString();
-        DataTableExport newExport = newAsset[tableName] as DataTableExport;
+        DataTableExport newExport = newAsset[tableName] as DataTableExport
+            ?? throw new InvalidDataException($"{newAssetPath.FullName}: no data table named '{tableName}'");
 
         TableDiff diff = DiffTableAssets(tableName, oldExport.Table, newExport.Table);
 
         if (diff.Patches.Count == 0 && diff.Inserts.Count == 0 && !diff.Reordered && diff.Removed.Count == 0) return;
-        Console.WriteLine(ToToml(diff, newAssetPath.FullName.Contains("Message/") ? "message" : "table"));
+        // Normalize Windows separators so "Message\\Foo.uasset" is
+        // recognised as a message table too.
+        string normalizedPath = newAssetPath.FullName.Replace('\\', '/');
+        Console.WriteLine(ToToml(diff, normalizedPath.Contains("Message/") ? "message" : "table"));
     }
 
     public static TableDiff DiffTableAssets(string table, UDataTable a, UDataTable b)
     {
-        var aRows = a.Data.ToDictionary(r => r.Name.ToString());
+        var aNames = a.Data.Select(r => r.Name.ToString()).ToList();
         var bNames = b.Data.Select(r => r.Name.ToString()).ToList();
+        foreach (var (names, which) in new[] { (aNames, "old"), (bNames, "new") })
+        {
+            var duplicate = names.GroupBy(n => n).FirstOrDefault(g => g.Count() > 1)?.Key;
+            if (duplicate != null)
+                throw new InvalidDataException($"Table '{table}' ({which}) has duplicate row name '{duplicate}'; cannot diff by row name");
+        }
+        var aRows = a.Data.ToDictionary(r => r.Name.ToString());
         var bSet = bNames.ToHashSet();
 
         var inserts = new List<RowInsert>();
@@ -94,6 +105,14 @@ public class TableDiffCommand : ICommand
                 }
 
                 if (!PlainValueEquals(old, value)) changes.Add(new FieldChange(field, old, value));
+            }
+
+            // Fields present in the old row but gone in the new one are
+            // reported too (as Removed changes), not silently dropped.
+            foreach (var (field, old) in aFields)
+            {
+                if (!fields.ContainsKey(field))
+                    changes.Add(new FieldChange(field, old, null, Removed: true));
             }
 
             if (changes.Count > 0) patches.Add(new RowPatch(name, changes));
@@ -137,20 +156,29 @@ public class TableDiffCommand : ICommand
     public static object? ToPlainValue(PropertyData p)
     {
         return p switch {
+            // Enum-valued byte properties store the value in EnumValue
+            // (an FName); Value is always 0 for them, so diffing Value
+            // made them invisible.
+            BytePropertyData { ByteType: BytePropertyType.FName } v => v.EnumValue?.ToString() ?? "",
             BytePropertyData v => (long) v.Value,
+            NamePropertyData v => v.Value?.ToString() ?? "",
+            EnumPropertyData v => v.Value?.ToString() ?? "",
             Int8PropertyData v => (long) v.Value,
             Int16PropertyData v => (long) v.Value,
             UInt16PropertyData v => (long) v.Value,
             IntPropertyData v => (long) v.Value,
             UInt32PropertyData v => (long) v.Value,
             Int64PropertyData v => (long) v.Value,
-            UInt64PropertyData v => (long) v.Value,
+            // TOML integers are signed 64-bit; a larger ulong cannot be
+            // represented, so report it as unsupported instead of
+            // wrapping it to a negative long.
+            UInt64PropertyData v => v.Value <= long.MaxValue
+                ? (long) v.Value
+                : new Unsupported(p.PropertyType.ToString(), v.Value.ToString(CultureInfo.InvariantCulture)),
             FloatPropertyData v => v.Value,
             DoublePropertyData v => v.Value,
             BoolPropertyData v => v.Value,
             StrPropertyData v => v.Value?.Value ?? "",
-            // NamePropertyData
-            // EnumPropertyData
             ArrayPropertyData v => v.Value.Select(ToPlainValue).ToList(),
             _ => new Unsupported(p.PropertyType.ToString(), JsonConvert.SerializeObject(p, UAsset.jsonSettings))
         };
@@ -171,7 +199,34 @@ public class TableDiffCommand : ICommand
         var sb = new StringBuilder();
         sb.AppendLine($"{kind} = {EscapeString(diff.Table)}");
 
-        if (diff.Reordered) sb.AppendLine($"# NOTE: rows reordered in new table ver");
+        if (diff.Reordered) sb.AppendLine($"# NOTE: rows reordered in new table ver (row order is not reproduced by tablepatch)");
+
+        // Unsupported fields (struct/object/...) cannot be written as
+        // TOML values; they are commented out below, which means an
+        // insert carrying one will not satisfy tablepatch's
+        // overwrite-all-fields rule. Say so loudly, with the list,
+        // instead of silently producing an unusable patch.
+        var unsupported = new List<string>();
+        foreach (var patch in diff.Patches)
+            foreach (var c in patch.Changes)
+                if (!c.Removed && ContainsUnsupported(c.New)) unsupported.Add($"{patch.Row}.{c.Field}");
+        foreach (var ins in diff.Inserts)
+            foreach (var (field, value) in ins.Fields)
+                if (ContainsUnsupported(value)) unsupported.Add($"{ins.Row}.{field}");
+        if (unsupported.Count > 0)
+        {
+            sb.AppendLine($"# WARNING: {unsupported.Count} field(s) have unsupported types and are commented out below: {string.Join(", ", unsupported)}");
+            Console.Error.WriteLine($"warning: {unsupported.Count} unsupported field(s) commented out of diff: {string.Join(", ", unsupported)}");
+        }
+
+        var removedFields = diff.Patches
+            .SelectMany(patch => patch.Changes.Where(c => c.Removed).Select(c => $"{patch.Row}.{c.Field}"))
+            .ToList();
+        if (removedFields.Count > 0)
+        {
+            sb.AppendLine($"# WARNING: {removedFields.Count} field(s) were removed in the new table; tablepatch cannot remove fields: {string.Join(", ", removedFields)}");
+            Console.Error.WriteLine($"warning: {removedFields.Count} removed field(s) cannot be expressed as a patch: {string.Join(", ", removedFields)}");
+        }
 
         foreach (var removed in diff.Removed)
         {
@@ -188,6 +243,12 @@ public class TableDiffCommand : ICommand
             sb.AppendLine("[patch.data]");
             foreach (var c in patch.Changes)
             {
+                if (c.Removed)
+                {
+                    string oldText = ContainsUnsupported(c.Old) ? "(unsupported type)" : StringValue(c.Old);
+                    sb.AppendLine($"# {c.Field} was removed in the new table (was {oldText}); tablepatch cannot remove fields");
+                    continue;
+                }
                 if (ContainsUnsupported(c.New))
                 {
                     sb.AppendLine($"# {c.Field} has unsupported type");
@@ -228,6 +289,7 @@ public class TableDiffCommand : ICommand
         return v switch {
             Unsupported => true,
             List<object?> l => l.Any(ContainsUnsupported),
+            Dictionary<string, object?> d => d.Values.Any(ContainsUnsupported),
             _ => false
         };
     }
@@ -279,7 +341,7 @@ public class TableDiffCommand : ICommand
     }
 }
 
-public record FieldChange(string Field, object? Old, object? New);
+public record FieldChange(string Field, object? Old, object? New, bool Removed = false);
 public record RowPatch(string Row, List<FieldChange> Changes);
 public record RowInsert(string Row, string? Before, string? After, Dictionary<string, object?> Fields);
 public record TableDiff(string Table, List<RowInsert> Inserts, List<RowPatch> Patches, List<string> Removed, bool Reordered);

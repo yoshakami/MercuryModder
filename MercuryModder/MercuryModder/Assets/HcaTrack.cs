@@ -26,9 +26,12 @@ public class HcaTrack
     public int FrameCount { get; private set; }
     public int NumSamples { get; private set; }
 
-    public uint Milliseconds { get { return (uint)(DurationSeconds * 1000.0); } }
-    public double DurationSeconds { get { return BlocksToSeconds((uint)FrameCount, SampleRate); } } //Seconds
-    public TimeSpan Duration { get { return new TimeSpan(0, 0, 0, (int)DurationSeconds); } }
+    public uint Milliseconds { get { return checked((uint)(DurationSeconds * 1000.0)); } }
+    // Prefer the exact sample count: FrameCount * 1024 overstates the
+    // length by up to a frame of padding. Fall back to frames only when
+    // the header carries no sample count.
+    public double DurationSeconds { get { return NumSamples > 0 ? (double)NumSamples / SampleRate : BlocksToSeconds(checked((uint)FrameCount), SampleRate); } }
+    public TimeSpan Duration { get { return TimeSpan.FromSeconds(DurationSeconds); } }
 
     //Loop
     public bool HasLoopData { get; private set; }
@@ -38,8 +41,8 @@ public class HcaTrack
     public double LoopStartSeconds { get { return BlocksToSeconds(LoopStart, SampleRate); } }
     public double LoopEndSeconds { get { return BlocksToSeconds(LoopEnd, SampleRate); } }
 
-    public uint LoopStartMs => (uint)((LoopStart * 1024.0) / SampleRate * 1000f);
-    public uint LoopEndMs => (uint)((LoopEnd * 1024.0) / SampleRate * 1000f);
+    public uint LoopStartMs => checked((uint)((LoopStart * 1024.0) / SampleRate * 1000f));
+    public uint LoopEndMs => checked((uint)((LoopEnd * 1024.0) / SampleRate * 1000f));
 
     public uint LoopStartSamples { get { return BlocksToSamples(LoopStart); } }
     public uint LoopEndSamples { get { return BlocksToSamples(LoopEnd); } }
@@ -51,13 +54,21 @@ public class HcaTrack
         IAudioFormat format = audio.AudioFormat;
         CriHcaFormat hca = audio.Audio.GetFormat<CriHcaFormat>();
 
+        if (hca?.Hca == null) throw new InvalidDataException("Not a valid HCA file (no HCA header)");
+        if (hca.Hca.SampleRate <= 0) throw new InvalidDataException($"HCA has invalid sample rate {hca.Hca.SampleRate}");
+        if (hca.Hca.ChannelCount <= 0) throw new InvalidDataException($"HCA has invalid channel count {hca.Hca.ChannelCount}");
+
         HasLoopData = hca.Hca.Looping;
-        LoopStart = (uint)hca.Hca.LoopStartFrame;
-        LoopEnd = (uint)hca.Hca.LoopEndFrame;
+        // Checked narrowing: throw on out-of-range values instead of
+        // silently wrapping them into lying metadata.
+        // Only meaningful when looping; a non-looping header may carry
+        // negative placeholders, which must not wrap to huge values.
+        LoopStart = HasLoopData ? checked((uint)hca.Hca.LoopStartFrame) : 0;
+        LoopEnd = HasLoopData ? checked((uint)hca.Hca.LoopEndFrame) : 0;
 
         FrameCount = hca.Hca.FrameCount;
-        Channels = (byte)hca.Hca.ChannelCount;
-        SampleRate = (ushort)hca.Hca.SampleRate;
+        Channels = checked((byte)hca.Hca.ChannelCount);
+        SampleRate = checked((ushort)hca.Hca.SampleRate);
         NumSamples = hca.Hca.SampleCount;
 
         IsValidAudioFile = true;
@@ -65,7 +76,7 @@ public class HcaTrack
 
     private static uint BlocksToMs(uint blocks, ushort sampleRate)
     {
-        return (uint)((blocks * 1024.0) / sampleRate * 1000f);
+        return checked((uint)((blocks * 1024.0) / sampleRate * 1000f));
     }
 
     private static double BlocksToSeconds(uint blocks, ushort sampleRate)
@@ -75,6 +86,6 @@ public class HcaTrack
 
     private static uint BlocksToSamples(uint blocks)
     {
-        return (uint)(blocks * 1024.0);
+        return checked((uint)(blocks * 1024.0));
     }
 }

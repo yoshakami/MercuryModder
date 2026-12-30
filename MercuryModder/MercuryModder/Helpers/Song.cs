@@ -18,14 +18,31 @@ public class Song
 
     public SongLoadType LoadType { get; private set; }
 
+    // Canonical genre folder names (also used for genre indexing elsewhere).
+    public static readonly string[] GENRES = new string[] { "Anipop", "Vocaloid", "Touhou", "2_5D", "Variety", "Original", "TanoC" };
+
     public Song(DirectoryInfo songDirectory)
     {
         Directory = songDirectory;
     }
 
+    // Case-insensitive canonicalisation of a genre / "Inferno" folder name.
+    // Returns null when the name is neither a known genre nor Inferno.
+    public static string? CanonicalParentName(string? name)
+    {
+        if (name == null) return null;
+        foreach (var genre in GENRES)
+        {
+            if (string.Equals(name, genre, StringComparison.OrdinalIgnoreCase)) return genre;
+        }
+        if (string.Equals(name, "Inferno", StringComparison.OrdinalIgnoreCase)) return "Inferno";
+        return null;
+    }
+
     public string GetRelativePath()
     {
-        return $"{Directory.Parent.Name}/{Directory.Name}";
+        var parent = CanonicalParentName(Directory.Parent?.Name) ?? Directory.Parent?.Name ?? "";
+        return $"{parent}/{Directory.Name}";
     }
 
     public static Song Load(string songDir)
@@ -44,26 +61,126 @@ public class Song
         throw new Exception($"Song directory does not contain any chart files ({songDir})");
     }
 
-    public static Song LoadSat(DirectoryInfo songDirectory)
+    private static SongExtra LoadExtra(DirectoryInfo songDirectory)
     {
         var extraPath = songDirectory.ToString() + "/extra.toml";
         SongExtra extra = new();
-        if (File.Exists(extraPath)) extra = TomletMain.To<SongExtra>(File.ReadAllText(extraPath));
+        if (File.Exists(extraPath)) extra = TomletMain.To<SongExtra>(File.ReadAllText(extraPath)) ?? new SongExtra();
+        extra.Tags ??= Array.Empty<SongTag>();
+        return extra;
+    }
 
+    // Genre from meta.toml wins when present and valid; otherwise the
+    // (canonicalised) parent folder name is used. Never overwrites a
+    // valid meta genre with the folder name.
+    private static void ResolveGenre(SongInfo meta, DirectoryInfo songDirectory)
+    {
+        var metaGenre = CanonicalParentName(meta.Genre);
+        if (metaGenre != null && metaGenre != "Inferno")
+        {
+            meta.Genre = metaGenre;
+            return;
+        }
+        var folderGenre = CanonicalParentName(songDirectory.Parent?.Name);
+        if (folderGenre != null && folderGenre != "Inferno")
+        {
+            meta.Genre = folderGenre;
+        }
+        // Otherwise leave whatever meta said (possibly null/invalid);
+        // CheckSong reports it as a problem instead of us guessing.
+    }
+
+    // Validate + apply [[difficulties]] from meta.toml.
+    // A present-but-malformed entry (missing/unknown name, missing
+    // difficulty, duplicate) is a hard error, raised while loading,
+    // i.e. before anything is written. A missing designer keeps the
+    // chart's own designer. Entries for dummy (missing) charts are
+    // validated but not applied, so a meta inferno entry can never
+    // advertise an Inferno chart that does not exist.
+    private static void ApplyDifficulties(SongInfo meta, DirectoryInfo songDirectory,
+        ChartContainer normal, ChartContainer hard, ChartContainer expert, ChartContainer inferno)
+    {
+        if (meta.Difficulties == null) return;
+
+        var containers = new Dictionary<string, ChartContainer>
+        {
+            { "normal", normal },
+            { "hard", hard },
+            { "expert", expert },
+            { "inferno", inferno },
+        };
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var diff in meta.Difficulties)
+        {
+            if (diff == null || string.IsNullOrWhiteSpace(diff.Name))
+                throw new Exception($"[meta.toml] {songDirectory}: [[difficulties]] entry is missing its \"name\"");
+            var name = diff.Name.Trim().ToLowerInvariant();
+            if (!containers.ContainsKey(name))
+                throw new Exception($"[meta.toml] {songDirectory}: [[difficulties]] entry has unknown name \"{diff.Name}\" (expected normal/hard/expert/inferno)");
+            if (!seen.Add(name))
+                throw new Exception($"[meta.toml] {songDirectory}: duplicate [[difficulties]] entry for \"{name}\"");
+            if (diff.Difficulty == null)
+                throw new Exception($"[meta.toml] {songDirectory}: [[difficulties]] entry \"{name}\" is missing its \"difficulty\"");
+
+            var container = containers[name];
+            if (container.Dummy) continue; // never dress up a dummy chart
+            container.Entry.Level = diff.Difficulty.Value;
+            if (!string.IsNullOrEmpty(diff.Designer)) container.Entry.NotesDesigner = diff.Designer;
+            container.Entry.NotesDesigner ??= "";
+        }
+    }
+
+    // If meta.toml gave no usable preview length, fall back to the
+    // preview stored in the first real chart.
+    private static void ResolvePreview(SongInfo meta, params ChartContainer[] containers)
+    {
+        if (meta.PreviewLength > 0) return;
+        foreach (var container in containers)
+        {
+            if (container == null || container.Dummy) continue;
+            var length = (container.Entry.PreviewEnd.Time - container.Entry.PreviewBegin.Time) / 1000f;
+            if (length > 0)
+            {
+                meta.PreviewStart = container.Entry.PreviewBegin.Time / 1000f;
+                meta.PreviewLength = length;
+                return;
+            }
+        }
+    }
+
+    public static Song LoadSat(DirectoryInfo songDirectory)
+    {
+        SongExtra extra = LoadExtra(songDirectory);
 
         var nra = new NotationReadArgs();
 
-        ChartContainer normal = ChartContainer.GetDummy(1f);
-        ChartContainer hard = ChartContainer.GetDummy(1f);
-        ChartContainer expert = ChartContainer.GetDummy(1f);
+        // Missing N/H/E charts get a dummy at level 0.1 (the game
+        // accepts that; level 0 can hide the song). A missing Inferno
+        // dummy stays at level 0, which is how the game hides it.
+        ChartContainer normal = ChartContainer.GetDummy(0.1f);
+        ChartContainer hard = ChartContainer.GetDummy(0.1f);
+        ChartContainer expert = ChartContainer.GetDummy(0.1f);
         ChartContainer inferno = ChartContainer.GetDummy(0f);
 
         var files = songDirectory.GetFiles("*.sat");
         files = files.Concat(songDirectory.GetFiles("*.map")).ToArray();
-        foreach (var file in files.OrderBy(f => f.FullName))
+        var seenDifficulties = new HashSet<Difficulty>();
+        foreach (var file in files.OrderBy(f => f.FullName, StringComparer.Ordinal))
         {
             var cc = new ChartContainer(file.FullName, nra);
-            
+
+            if (cc.Entry.Difficulty != Difficulty.Normal &&
+                cc.Entry.Difficulty != Difficulty.Hard &&
+                cc.Entry.Difficulty != Difficulty.Expert &&
+                cc.Entry.Difficulty != Difficulty.Inferno)
+            {
+                Console.WriteLine($"ignored {file.FullName}: unknown chart difficulty {cc.Entry.Difficulty}");
+                continue;
+            }
+            if (!seenDifficulties.Add(cc.Entry.Difficulty))
+                throw new Exception($"[LoadSat] Duplicate {cc.Entry.Difficulty} chart in {songDirectory} ({file.Name})");
+
             if (cc.Entry.Difficulty == Difficulty.Normal) normal = cc;
             if (cc.Entry.Difficulty == Difficulty.Hard) hard = cc;
             if (cc.Entry.Difficulty == Difficulty.Expert) expert = cc;
@@ -76,13 +193,37 @@ public class Song
         else if (!hard.Dummy) meta = SongInfo.FromEntry(hard.Entry);
         else if (!expert.Dummy) meta = SongInfo.FromEntry(expert.Entry);
         else if (!inferno.Dummy) meta = SongInfo.FromEntry(inferno.Entry);
-        
+
         if (meta == null)
         {
             throw new Exception($"[LoadSat] No difficulty with metadata provided for {songDirectory}");
         }
-        
-        meta.Genre = songDirectory.Parent.Name;
+
+        // meta.toml is honoured for .sat songs too when present:
+        // non-empty fields override the chart-derived metadata.
+        var metaPath = songDirectory.ToString() + "/meta.toml";
+        if (File.Exists(metaPath))
+        {
+            var fileMeta = TomletMain.To<SongInfo>(File.ReadAllText(metaPath));
+            if (fileMeta != null)
+            {
+                if (!string.IsNullOrEmpty(fileMeta.Title)) meta.Title = fileMeta.Title;
+                if (!string.IsNullOrEmpty(fileMeta.Artist)) meta.Artist = fileMeta.Artist;
+                if (!string.IsNullOrEmpty(fileMeta.Rubi)) meta.Rubi = fileMeta.Rubi;
+                if (!string.IsNullOrEmpty(fileMeta.Bpm)) meta.Bpm = fileMeta.Bpm;
+                if (!string.IsNullOrEmpty(fileMeta.Genre)) meta.Genre = fileMeta.Genre;
+                if (fileMeta.PreviewLength > 0)
+                {
+                    meta.PreviewStart = fileMeta.PreviewStart;
+                    meta.PreviewLength = fileMeta.PreviewLength;
+                }
+                meta.Difficulties = fileMeta.Difficulties;
+            }
+        }
+
+        ResolveGenre(meta, songDirectory);
+        ApplyDifficulties(meta, songDirectory, normal, hard, expert, inferno);
+        ResolvePreview(meta, normal, hard, expert, inferno);
 
         return new Song(songDirectory)
         {
@@ -102,50 +243,50 @@ public class Song
         if (!File.Exists(metaPath)) throw new Exception($"[LoadMer] Song directory {songDirectory} does not contain a meta.toml file");
         var meta = TomletMain.To<SongInfo>(File.ReadAllText(metaPath));
 
-        var extraPath = songDirectory.ToString() + "/extra.toml";
-        SongExtra extra = new();
-        if (File.Exists(extraPath)) extra = TomletMain.To<SongExtra>(File.ReadAllText(extraPath));
+        SongExtra extra = LoadExtra(songDirectory);
 
         var nra = new NotationReadArgs();
 
-        // Load all difficulties with dummy values and replace with proper charts
-        // TODO: Kinda meh but will do for now
-        ChartContainer normal = ChartContainer.GetDummy(1f);
-        ChartContainer hard = ChartContainer.GetDummy(1f);
-        ChartContainer expert = ChartContainer.GetDummy(1f);
+        // Load all difficulties with dummy values and replace with proper charts.
+        // Missing N/H/E: dummy level 0.1. Missing Inferno: dummy level 0.
+        ChartContainer normal = ChartContainer.GetDummy(0.1f);
+        ChartContainer hard = ChartContainer.GetDummy(0.1f);
+        ChartContainer expert = ChartContainer.GetDummy(0.1f);
         ChartContainer inferno = ChartContainer.GetDummy(0f);
-        if (File.Exists($"{songDirectory}/normal.mer")) normal = new ChartContainer($"{songDirectory}/normal.mer", nra);
-        if (File.Exists($"{songDirectory}/0.mer")) normal = new ChartContainer($"{songDirectory}/0.mer", nra);
-        if (File.Exists($"{songDirectory}/hard.mer")) hard = new ChartContainer($"{songDirectory}/hard.mer", nra);
-        if (File.Exists($"{songDirectory}/1.mer")) hard = new ChartContainer($"{songDirectory}/1.mer", nra);
-        if (File.Exists($"{songDirectory}/expert.mer")) expert = new ChartContainer($"{songDirectory}/expert.mer", nra);
-        if (File.Exists($"{songDirectory}/2.mer")) expert = new ChartContainer($"{songDirectory}/2.mer", nra);
-        if (File.Exists($"{songDirectory}/inferno.mer")) inferno = new ChartContainer($"{songDirectory}/inferno.mer", nra);
-        if (File.Exists($"{songDirectory}/3.mer")) inferno = new ChartContainer($"{songDirectory}/3.mer", nra);
 
-        meta.Genre = songDirectory.Parent.Name;
-
-        // TODO: there has to be a better way...
-        foreach (var diff in meta.Difficulties)
+        var knownNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
-            if (diff.Name == "normal") {
-                normal.Entry.Level = (float) diff.Difficulty;
-                normal.Entry.NotesDesigner = diff.Designer;
+            { "normal.mer", "normal" },
+            { "0.mer", "normal" },
+            { "hard.mer", "hard" },
+            { "1.mer", "hard" },
+            { "expert.mer", "expert" },
+            { "2.mer", "expert" },
+            { "inferno.mer", "inferno" },
+            { "3.mer", "inferno" },
+        };
+        var seenSlots = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in songDirectory.GetFiles("*.mer").OrderBy(f => f.Name, StringComparer.Ordinal))
+        {
+            if (!knownNames.TryGetValue(file.Name, out var slot))
+            {
+                Console.WriteLine($"ignored {file.FullName}: unknown .mer filename (expected normal/0, hard/1, expert/2 or inferno/3 .mer)");
+                continue;
             }
-            if (diff.Name == "hard") {
-                hard.Entry.Level = (float) diff.Difficulty;
-                hard.Entry.NotesDesigner = diff.Designer;
-            }
-            if (diff.Name == "expert") {
-                expert.Entry.Level = (float) diff.Difficulty;
-                expert.Entry.NotesDesigner = diff.Designer;
-            }
-            if (diff.Name == "inferno" && inferno != null) {
-                inferno.Entry.Level = (float) diff.Difficulty;
-                inferno.Entry.NotesDesigner = diff.Designer;
-            }
+            if (seenSlots.TryGetValue(slot, out var previous))
+                throw new Exception($"[LoadMer] Duplicate {slot} chart in {songDirectory}: both {previous} and {file.Name} present");
+            seenSlots[slot] = file.Name;
 
+            var cc = new ChartContainer(file.FullName, nra);
+            if (slot == "normal") normal = cc;
+            else if (slot == "hard") hard = cc;
+            else if (slot == "expert") expert = cc;
+            else if (slot == "inferno") inferno = cc;
         }
+
+        ResolveGenre(meta, songDirectory);
+        ApplyDifficulties(meta, songDirectory, normal, hard, expert, inferno);
+        ResolvePreview(meta, normal, hard, expert, inferno);
 
         return new Song(songDirectory)
         {
@@ -178,7 +319,7 @@ public class Song
             {
                 if (value == "Anime/POP") _genre = "Anipop";
                 else if (value == "HARDCORE TANO*C") _genre = "TanoC";
-                else _genre = value;
+                else _genre = CanonicalParentName(value) ?? value;
             }
         }
 
@@ -228,7 +369,7 @@ public class Song
         [TomlProperty("designer")]
         public string? Designer { get; set; }
 
-        public int DifficultyId { get => Array.IndexOf(DIFFICULTIES, Name); }
+        public int DifficultyId { get => Name == null ? -1 : Array.IndexOf(DIFFICULTIES, Name.Trim().ToLowerInvariant()); }
     }
 
 
@@ -278,8 +419,11 @@ public class Song
 
             entry.Title = "Dummy chart";
             entry.Artist = "MercuryModder";
-            entry.NotesDesigner = "MercuryModder (dummy)";
+            // Dummy designer is "-" (never null, never a fake name that
+            // could leak into the tables as a real designer).
+            entry.NotesDesigner = "-";
             entry.Level = difficulty;
+            entry.ClearThreshold = 0f;
 
             ChartContainer cc = new ChartContainer(chart, entry);
             cc._dummy = true;
@@ -351,14 +495,17 @@ public class Song
         BOSS_TENSHI = 20001,
     }
 
+    // Everything extra.toml can carry. Defaults reproduce the values
+    // modify used to hardcode, so existing extra.toml files (and songs
+    // without one) inject exactly as before.
     public class SongExtra
     {
         [TomlProperty("release_date")]
         public DateTimeOffset? ReleaseDate { get; set; }
-        
+
         [TomlProperty("inf_release_date")]
         public DateTimeOffset? InfReleaseDate { get; set; }
-        
+
         [TomlProperty("disable_date")]
         public DateTimeOffset? DisableDate { get; set; }
 
@@ -371,11 +518,45 @@ public class Song
         [TomlProperty("movie_asset")]
         public string MovieAsset { get; set; } = "-";
 
+        [TomlProperty("movie_asset_hard")]
+        public string MovieAssetHard { get; set; } = "-";
+
+        [TomlProperty("movie_asset_expert")]
+        public string MovieAssetExpert { get; set; } = "-";
+
+        [TomlProperty("movie_asset_inferno")]
+        public string MovieAssetInferno { get; set; } = "-";
+
+        [TomlProperty("copyright")]
+        public string Copyright { get; set; } = "-";
+
+        [TomlProperty("hashtag")]
+        public string Hashtag { get; set; } = "Nim_WAC";
+
         [TomlProperty("init_item")]
         public bool InitItem { get; set; } = true;
-        
+
         [TomlProperty("inf_init_item")]
         public bool InfInitItem { get; set; } = true;
+
+        [TomlProperty("require_purchase")]
+        public bool RequirePurchase { get; set; } = false;
+
+        [TomlProperty("required_wp_cost")]
+        public int RequiredWPCost { get; set; } = 0;
+
+        [TomlProperty("vip_pre_open")]
+        public bool VipPreOpen { get; set; } = false;
+
+        [TomlProperty("gain_wacca_point")]
+        public int GainWaccaPoint { get; set; } = 0;
+
+        // Raw wacca time values (not dates), written as-is.
+        [TomlProperty("adapt_start_time")]
+        public long AdaptStartTime { get; set; } = 0;
+
+        [TomlProperty("adapt_end_time")]
+        public long AdaptEndTime { get; set; } = 0;
 
         [TomlProperty("inf_require_purchase")]
         public bool InfRequirePurchase { get; set; } = false;
@@ -383,7 +564,96 @@ public class Song
         [TomlProperty("inf_wp_cost")]
         public int InfWPCost { get; set; } = 0;
 
+        [TomlProperty("inf_vip_pre_open")]
+        public bool InfVipPreOpen { get; set; } = false;
+
+        [TomlProperty("inf_gain_wacca_point")]
+        public int InfGainWaccaPoint { get; set; } = 0;
+
         [TomlProperty("original")]
         public bool Original { get; set; } = false;
+
+        [TomlProperty("collaboration")]
+        public byte Collaboration { get; set; } = 0;
+
+        [TomlProperty("training_level")]
+        public byte TrainingLevel { get; set; } = 0;
+
+        [TomlProperty("wacca_point_cost")]
+        public int WaccaPointCost { get; set; } = 0;
+
+        // 0 = use the --version option.
+        [TomlProperty("version_no")]
+        public uint VersionNo { get; set; } = 0;
+
+        [TomlProperty("recommend")]
+        public bool Recommend { get; set; } = false;
+
+        [TomlProperty("work_buffer")]
+        public ulong WorkBuffer { get; set; } = 0;
+
+        // -1 = derive from the genre; >= 0 is written raw.
+        [TomlProperty("score_genre")]
+        public int ScoreGenre { get; set; } = -1;
+
+        // -1 = chart ClearThreshold when available, else the auto
+        // threshold for the difficulty.
+        [TomlProperty("clear_norma_normal")]
+        public float ClearNormaNormal { get; set; } = -1f;
+
+        [TomlProperty("clear_norma_hard")]
+        public float ClearNormaHard { get; set; } = -1f;
+
+        [TomlProperty("clear_norma_expert")]
+        public float ClearNormaExpert { get; set; } = -1f;
+
+        [TomlProperty("clear_norma_inferno")]
+        public float ClearNormaInferno { get; set; } = -1f;
+
+        [TomlProperty("valid_culture_ja_jp")]
+        public bool ValidCultureJaJp { get; set; } = true;
+
+        [TomlProperty("valid_culture_en_us")]
+        public bool ValidCultureEnUs { get; set; } = true;
+
+        [TomlProperty("valid_culture_zh_hant_tw")]
+        public bool ValidCultureZhHantTw { get; set; } = true;
+
+        [TomlProperty("valid_culture_en_hk")]
+        public bool ValidCultureEnHk { get; set; } = true;
+
+        [TomlProperty("valid_culture_en_sg")]
+        public bool ValidCultureEnSg { get; set; } = true;
+
+        [TomlProperty("valid_culture_ko_kr")]
+        public bool ValidCultureKoKr { get; set; } = true;
+
+        [TomlProperty("valid_culture_zh_hans_cn_guest")]
+        public bool ValidCultureZhHansCnGuest { get; set; } = true;
+
+        [TomlProperty("valid_culture_zh_hans_cn_general")]
+        public bool ValidCultureZhHansCnGeneral { get; set; } = true;
+
+        [TomlProperty("valid_culture_zh_hans_cn_vip")]
+        public bool ValidCultureZhHansCnVip { get; set; } = true;
+
+        [TomlProperty("valid_culture_offline")]
+        public bool ValidCultureOffline { get; set; } = true;
+
+        [TomlProperty("valid_culture_none_active")]
+        public bool ValidCultureNoneActive { get; set; } = false;
+
+        // Empty = fall back to the song title (previous behaviour).
+        [TomlProperty("name_tag")]
+        public string NameTag { get; set; } = "";
+
+        [TomlProperty("explanation_text_tag")]
+        public string ExplanationTextTag { get; set; } = "";
+
+        [TomlProperty("inf_name_tag")]
+        public string InfNameTag { get; set; } = "";
+
+        [TomlProperty("inf_explanation_text_tag")]
+        public string InfExplanationTextTag { get; set; } = "";
     }
 }

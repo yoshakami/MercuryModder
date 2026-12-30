@@ -1,0 +1,196 @@
+Export everything: slug collisions, missing diffs, missing cues, genre 7
+(from Yosh's 2026-12-31 export log: 351 songs, 35 errors --
+18 slug collisions, 11 missing .mer files, 6 NullReference in audio)
+
+1. Slug collisions (Cotton_Candy 4005 vs 6123, LubedeR, Cyaegha, ...):
+   same title -> same folder -> File.Copy throws, second song lost and
+   its idStore entry overwrites the first. Empty slug (4027, 6114)
+   writes into the genre root. Fix: empty slug falls back to the song
+   ID; a taken slug gets _<id> appended.
+   IMPORTANT: delete the old custom_tracks folder before re-exporting,
+   or every song "collides" with its previous export.
+
+2. Missing chart files (S06-281_00.mer etc., mostly 6267-6283):
+   songs that only have some difficulties abort the whole song.
+   Fix: skip the missing diff, export the rest; audio cue is taken
+   from whichever diffs exist. Modify fills missing diffs with
+   dummies, and a missing Inferno stays hidden.
+
+3. NullReferenceException in audio extraction (6269, 6270, 6274,
+   6275, 6278, 6279): cue/track lookup returns null for these.
+   Fix: null-check cue, TrackIds, track, bank and entry; if audio
+   cannot be found, warn and keep the charts/meta/jacket instead of
+   losing the song. Those songs will need track.wav supplied by hand
+   before check/modify pass -- the warning names the cue to look for.
+
+4. Genre 7 (ALL 351 songs exported to Invalid7): check/modify only
+   know genres 0-6, so every exported song would be silently ignored
+   on re-import. Fix: add "Invalid7"/"Invalid8" to GENRES in
+   CheckCommand and ModifyCommand (index = ScoreGenre, so 7 stays 7)
+   and create the folder in PrepareCommand.
+
+Apply with:  git apply mercurymodder-export-everything-fix.patch
+(from the root of your MercuryModder clone; hunks are against
+upstream master, your fork's line numbers differ -- if a hunk fails,
+apply that piece by hand, each piece is independent.)
+
+--- a/MercuryModder/MercuryModder/Commands/ExportCommand.cs
++++ b/MercuryModder/MercuryModder/Commands/ExportCommand.cs
+@@
+                 int genreId = mptEntry.GetValue<int>("ScoreGenre");
+                 string title = mptEntry.GetValue<string>("MusicMessage");
+ 
+-                // Save ID to ID store
+-                DirectoryInfo outDir = new DirectoryInfo($"{outputDir}/{GENRE_DIRS[genreId]}/{GenerateSlug(title)}");
++                // Empty slug -> song ID; taken slug -> append _<id> so
++                // duplicate titles (Cotton_Candy x2, ...) both export.
++                string slug = GenerateSlug(title);
++                if (slug.Length == 0) slug = $"{id}";
++                if (idStore.ContainsKey($"{GENRE_DIRS[genreId]}/{slug}"))
++                    slug = $"{slug}_{id}";
++                int suffix = 2;
++                while (idStore.ContainsKey($"{GENRE_DIRS[genreId]}/{slug}"))
++                    slug = $"{GenerateSlug(title)}_{id}_{suffix++}";
++
++                DirectoryInfo outDir = new DirectoryInfo($"{outputDir}/{GENRE_DIRS[genreId]}/{slug}");
+                 Directory.CreateDirectory(outDir.ToString());
+                 Console.WriteLine($"{id:0000} {outDir}");
+-                idStore[$"{GENRE_DIRS[genreId]}/{GenerateSlug(title)}"] = (int) id;
++                idStore[$"{GENRE_DIRS[genreId]}/{slug}"] = (int) id;
+@@
+                 for (int diff = 0; diff < 4; diff++)
+                 {
+                     if (diff == 3 && diffInferno == 0.0) continue;
+ 
+                     string chartPath = $"{gameDir}/Mercury/Content/MusicData/{assetDir}/S{id:00-000}_{diff:00}.mer";
+ 
++                    // Some songs only have some difficulties; export
++                    // what exists instead of aborting the whole song.
++                    if (!File.Exists(chartPath))
++                    {
++                        Console.WriteLine($"\t{diffNames[diff]} chart missing ({chartPath}), skipping that diff");
++                        continue;
++                    }
++
+                     // Copy original chart over
+                     File.Copy(chartPath, $"{outDir}/{diffNames[diff]}.mer");
+ 
+                     // Load chart to get cue name
+                     Song.ChartContainer cc = new Song.ChartContainer(chartPath, new NotationReadArgs());
+                     diffCues.Add(diff, cc.Entry.AudioFile);
+                 }
+ 
+-                // TODO: Idk pull this out into a helper func this looks kinda bad
+-
+-                if (diffCues[0] == diffCues[1] && diffCues[1] == diffCues[2])
+-                {
+-                    Cue cue = cueFile.GetCue(diffCues[0]);
+-                    Track track = cueFile.GetTrack(cue.TrackIds[1]);
+-                    CriAfs2Archive bank = banks[track.StreamAwbPortNo];
+-                    CriAfs2Entry entry = bank.GetById(track.StreamAwbId);
+-                    byte[] hcaBytes = new byte[entry.Length];
+-                    var trackStream = entry.Open(bankStreams[track.StreamAwbPortNo]);
+-                    trackStream.Read(hcaBytes);
+-                    trackStream.Close();
+-                    byte[] wavBytes = AudioHelper.ConvertHCAToWAV(hcaBytes);
+-                    File.WriteAllBytes($"{outDir}/track.wav", wavBytes);
+-                } else
+-                {
+-                    for (int i = 0; i < 3; i++)
+-                    {
+-                        Cue cue = cueFile.GetCue(diffCues[i]);
+-                        Track track = cueFile.GetTrack(cue.TrackIds[1]);
+-                        CriAfs2Archive bank = banks[track.StreamAwbPortNo];
+-                        CriAfs2Entry entry = bank.GetById(track.StreamAwbId);
+-                        byte[] hcaBytes = new byte[entry.Length];
+-                        var trackStream = entry.Open(bankStreams[track.StreamAwbPortNo]);
+-                        trackStream.Read(hcaBytes);
+-                        trackStream.Close();
+-                        byte[] wavBytes = AudioHelper.ConvertHCAToWAV(hcaBytes);
+-                        File.WriteAllBytes($"{outDir}/track-{diffNames[i]}.wav", wavBytes);
+-                    }
+-                }
+-
+-                if (diffInferno != 0.0f && diffCues[0] != diffCues[3])
+-                {
+-                    Cue cue = cueFile.GetCue(diffCues[3]);
+-                    Track track = cueFile.GetTrack(cue.TrackIds[1]);
+-                    CriAfs2Archive bank = banks[track.StreamAwbPortNo];
+-                    CriAfs2Entry entry = bank.GetById(track.StreamAwbId);
+-                    byte[] hcaBytes = new byte[entry.Length];
+-                    var trackStream = entry.Open(bankStreams[track.StreamAwbPortNo]);
+-                    trackStream.Read(hcaBytes);
+-                    trackStream.Close();
+-                    byte[] wavBytes = AudioHelper.ConvertHCAToWAV(hcaBytes);
+-                    File.WriteAllBytes($"{outDir}/track-inferno.wav", wavBytes);
+-                }
++                // Audio: one distinct cue across existing diffs ->
++                // track.wav; several -> per-diff files. A cue that
++                // cannot be resolved warns instead of throwing, so
++                // charts/meta/jacket still export.
++                void ExtractAudio(string cueName, string outPath)
++                {
++                    Cue cue = cueFile.GetCue(cueName);
++                    Track track = (cue?.TrackIds != null && cue.TrackIds.Length > 1)
++                        ? cueFile.GetTrack(cue.TrackIds[1]) : null;
++                    CriAfs2Archive bank = (track != null && track.StreamAwbPortNo < banks.Count)
++                        ? banks[track.StreamAwbPortNo] : null;
++                    CriAfs2Entry entry = bank?.GetById(track.StreamAwbId);
++                    if (entry == null)
++                    {
++                        Console.WriteLine($"\tWARNING: audio cue '{cueName}' not found, {outPath} not written -- supply track.wav by hand");
++                        return;
++                    }
++                    byte[] hcaBytes = new byte[entry.Length];
++                    var trackStream = entry.Open(bankStreams[track.StreamAwbPortNo]);
++                    trackStream.Read(hcaBytes);
++                    trackStream.Close();
++                    File.WriteAllBytes(outPath, AudioHelper.ConvertHCAToWAV(hcaBytes));
++                }
++
++                var baseCues = diffCues.Where(kv => kv.Key < 3)
++                                       .Select(kv => kv.Value).Distinct().ToList();
++                if (baseCues.Count == 1)
++                {
++                    ExtractAudio(baseCues[0], $"{outDir}/track.wav");
++                }
++                else
++                {
++                    foreach (var kv in diffCues.Where(kv => kv.Key < 3))
++                        ExtractAudio(kv.Value, $"{outDir}/track-{diffNames[kv.Key]}.wav");
++                }
++
++                if (diffInferno != 0.0f && diffCues.ContainsKey(3)
++                    && !baseCues.Contains(diffCues[3]))
++                {
++                    ExtractAudio(diffCues[3], $"{outDir}/track-inferno.wav");
++                }
+ 
+             } catch (Exception e)
+             {
+                 Console.WriteLine($"Error while extracting {id:0000}:");
+                 Console.WriteLine(e);
+             }
+--- a/MercuryModder/MercuryModder/Commands/CheckCommand.cs
++++ b/MercuryModder/MercuryModder/Commands/CheckCommand.cs
+@@
+-    static string[] GENRES = new string[] { "Anipop", "Vocaloid", "Touhou", "2_5D", "Variety", "Original", "TanoC" };
++    // Index in this array IS the ScoreGenre value; 7/8 are the custom
++    // genres export creates (Nana+ puts every custom song in 7).
++    static string[] GENRES = new string[] { "Anipop", "Vocaloid", "Touhou", "2_5D", "Variety", "Original", "TanoC", "Invalid7", "Invalid8" };
+--- a/MercuryModder/MercuryModder/Commands/ModifyCommand.cs
++++ b/MercuryModder/MercuryModder/Commands/ModifyCommand.cs
+@@
+-    static string[] GENRES = new string[] { "Anipop", "Vocaloid", "Touhou", "2_5D", "Variety", "Original", "TanoC" };
++    // Index in this array IS the ScoreGenre value; 7/8 are the custom
++    // genres export creates (Nana+ puts every custom song in 7).
++    static string[] GENRES = new string[] { "Anipop", "Vocaloid", "Touhou", "2_5D", "Variety", "Original", "TanoC", "Invalid7", "Invalid8" };
+--- a/MercuryModder/MercuryModder/Commands/PrepareCommand.cs
++++ b/MercuryModder/MercuryModder/Commands/PrepareCommand.cs
+@@
+         trackDir.CreateSubdirectory("TanoC");
+ 
++        trackDir.CreateSubdirectory("Invalid7");
++
+         // For the purpose of adding inferno charts to existing songs
+         trackDir.CreateSubdirectory("Inferno");
